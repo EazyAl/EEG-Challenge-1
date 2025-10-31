@@ -47,7 +47,7 @@ from pathlib import Path
 import torch
 import numpy as np
 from braindecode.datasets import BaseConcatDataset
-from braindecode.preprocessing import preprocess, Preprocessor, create_windows_from_events, scale
+from braindecode.preprocessing import preprocess, Preprocessor, create_windows_from_events
 from braindecode.models import EEGNeX
 from torch.utils.data import DataLoader
 from sklearn.model_selection import train_test_split
@@ -122,6 +122,33 @@ raw = dataset_ccd.datasets[0].raw  # get the Raw object of the first recording
 EPOCH_LEN_S = 2.0
 SFREQ = 100  # by definition here
 
+# Define z-score normalization function for braindecode preprocessing
+def z_score_normalize(data):
+    """
+    Z-score normalization (standardization) per channel.
+    Makes each channel have zero mean and unit variance.
+    
+    Parameters:
+    -----------
+    data : array-like
+        EEG data (n_channels, n_times) or similar shape
+        
+    Returns:
+    --------
+    normalized_data : array-like
+        Z-score normalized data
+    """
+    # Calculate mean and std along the time axis (last axis)
+    # Keep dimensions for broadcasting
+    data = np.array(data)
+    mean = np.mean(data, axis=-1, keepdims=True)
+    std = np.std(data, axis=-1, keepdims=True)
+    # Avoid division by zero
+    std = np.where(std < 1e-8, 1.0, std)
+    # Normalize
+    normalized = (data - mean) / std
+    return normalized
+
 transformation_offline = [
     # Trial annotation preprocessing
     Preprocessor(
@@ -134,7 +161,7 @@ transformation_offline = [
     
     # Z-score normalization (standardization) per channel
     # This makes each channel have zero mean and unit variance
-    Preprocessor(scale, channel_wise=True, apply_on_array=True),
+    Preprocessor(z_score_normalize, apply_on_array=True),
 ]
 preprocess(dataset_ccd, transformation_offline, n_jobs=1)
 
