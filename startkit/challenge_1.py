@@ -59,6 +59,22 @@ from tqdm import tqdm
 import copy
 from joblib import Parallel, delayed
 
+# %% Test Mode Configuration [code]
+# Set to True for minimal testing (checks preprocessing/data loading without full training)
+TEST_MODE = True  # Set to False for full training
+
+if TEST_MODE:
+    print("=" * 60)
+    print("RUNNING IN TEST MODE - Minimal compute for validation")
+    print("=" * 60)
+    MAX_SUBJECTS = 1  # Use only 1 subject for testing
+    MAX_WINDOWS = 50  # Limit windows to 50 for testing
+    TEST_EPOCHS = 1  # Only 1 epoch for testing
+else:
+    MAX_SUBJECTS = None  # Use all subjects
+    MAX_WINDOWS = None  # Use all windows
+    TEST_EPOCHS = None  # Use full epoch count
+
 # Identify whether a CUDA-enabled GPU is available
 device = "cuda" if torch.cuda.is_available() else "cpu"
 if device == "cuda":
@@ -242,23 +258,30 @@ else:
 # Extract meta information
 meta_information = single_windows.get_metadata()
 
-# Inspect meta information
-from matplotlib.pylab import plt
-fig, ax = plt.subplots(figsize=(15, 5))
-ax = meta_information["target"].plot.hist(bins=30, ax=ax, color='lightblue')
-ax.set_xlabel("Response Time (s)")
-ax.set_ylabel("Frequency")
-ax.set_title("Distribution of Response Times")
-plt.savefig("response_time_distribution.png")
-
-valid_frac = 0.1
-test_frac = 0.1
-seed = 2025
-
+# Limit subjects in test mode
 subjects = meta_information["subject"].unique()
 sub_rm = ["NDARWV769JM7", "NDARME789TD2", "NDARUA442ZVF", "NDARJP304NK1",
           "NDARTY128YLU", "NDARDW550GU6", "NDARLD243KRE", "NDARUJ292JXV", "NDARBA381JGH"]
 subjects = [s for s in subjects if s not in sub_rm]
+
+# In test mode, limit to first few subjects
+if TEST_MODE and MAX_SUBJECTS is not None:
+    subjects = subjects[:MAX_SUBJECTS]
+    print(f"TEST MODE: Limiting to {len(subjects)} subject(s): {subjects}")
+
+# Inspect meta information (skip plot in test mode for speed)
+if not TEST_MODE:
+    from matplotlib.pylab import plt
+    fig, ax = plt.subplots(figsize=(15, 5))
+    ax = meta_information["target"].plot.hist(bins=30, ax=ax, color='lightblue')
+    ax.set_xlabel("Response Time (s)")
+    ax.set_ylabel("Frequency")
+    ax.set_title("Distribution of Response Times")
+    plt.savefig("response_time_distribution.png")
+
+valid_frac = 0.1
+test_frac = 0.1
+seed = 2025
 
 train_subj, valid_test_subject = train_test_split(
     subjects, test_size=(valid_frac + test_frac), random_state=check_random_state(seed), shuffle=True
@@ -289,13 +312,19 @@ train_set = BaseConcatDataset(train_set)
 valid_set = BaseConcatDataset(valid_set)
 test_set = BaseConcatDataset(test_set)
 
+# Limit windows in test mode (simplified - just limit batch size and don't process all data)
+if TEST_MODE and MAX_WINDOWS is not None:
+    print(f"TEST MODE: Will limit processing to first {MAX_WINDOWS} windows during training")
+    # We'll handle this via DataLoader sampling or early stopping in training
+
 print("Number of examples in each split in the minirelease")
 print(f"Train:\t{len(train_set)}")
 print(f"Valid:\t{len(valid_set)}")
 print(f"Test:\t{len(test_set)}")
 
 # %% Create dataloaders [code]
-batch_size = 128
+# Use smaller batch size in test mode for faster processing
+batch_size = 4 if TEST_MODE else 128
 num_workers = 0 # avoid multiprocessing issues on macOS, but you can set it to >0 on Linux, or wrapped this code into function.
 
 train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, num_workers=num_workers)
@@ -315,6 +344,52 @@ model = EEGNeX(
 print(model)
 model.to(device)
 
+# %% Validate Preprocessing and Data Loading [code]
+# Test that preprocessing worked correctly
+if TEST_MODE:
+    print("\n" + "=" * 60)
+    print("VALIDATING PREPROCESSING AND DATA LOADING")
+    print("=" * 60)
+    
+    # Test a few windows from the dataset
+    print("\n1. Testing window shapes and normalization:")
+    for i in range(min(3, len(train_set))):
+        X, y = train_set[i]
+        print(f"   Window {i}: X shape={X.shape}, y={y.item():.4f}")
+        # Check normalization (mean should be ~0, std should be ~1)
+        mean_per_channel = np.mean(X.numpy(), axis=-1)
+        std_per_channel = np.std(X.numpy(), axis=-1)
+        print(f"      Channel means (first 5): {mean_per_channel[:5]}")
+        print(f"      Channel stds (first 5): {std_per_channel[:5]}")
+        # Verify normalization
+        if np.abs(mean_per_channel).max() < 0.1 and 0.9 < std_per_channel.mean() < 1.1:
+            print(f"      ✓ Normalization looks good!")
+        else:
+            print(f"      ⚠ Normalization may need adjustment")
+    
+    # Test dataloader
+    print("\n2. Testing DataLoader:")
+    test_loader = DataLoader(train_set, batch_size=4, shuffle=False, num_workers=0)
+    for batch_idx, batch in enumerate(test_loader):
+        X, y = batch[0], batch[1]
+        print(f"   Batch {batch_idx}: X shape={X.shape}, y shape={y.shape}")
+        if batch_idx >= 2:  # Only test first 3 batches
+            break
+    
+    # Test forward pass
+    print("\n3. Testing model forward pass:")
+    model.eval()
+    with torch.no_grad():
+        test_X = torch.randn(2, 129, 200).to(device)  # Batch of 2, 129 chans, 200 timepoints
+        test_output = model(test_X)
+        print(f"   Input shape: {test_X.shape}")
+        print(f"   Output shape: {test_output.shape}")
+        print(f"   ✓ Model forward pass successful!")
+    
+    print("\n" + "=" * 60)
+    print("PREPROCESSING AND DATA LOADING VALIDATION COMPLETE")
+    print("=" * 60 + "\n")
+
 # %% Define training functions [code]
 def train_one_epoch(
     dataloader: DataLoader,
@@ -325,18 +400,25 @@ def train_one_epoch(
     epoch: int,
     device,
     print_batch_stats: bool = True,
+    max_batches: Optional[int] = None,  # Limit batches in test mode
 ):
     model.train()
 
     total_loss = 0.0
     sum_sq_err = 0.0
     n_samples = 0
+    
+    # Limit total batches in test mode
+    total_iterations = min(len(dataloader), max_batches) if max_batches else len(dataloader)
 
     progress_bar = tqdm(
-        enumerate(dataloader), total=len(dataloader), disable=not print_batch_stats
+        enumerate(dataloader), total=total_iterations, disable=not print_batch_stats
     )
 
     for batch_idx, batch in progress_bar:
+        # Stop early in test mode
+        if max_batches and batch_idx >= max_batches:
+            break
         # Support datasets that may return (X, y) or (X, y, ...)
         X, y = batch[0], batch[1]
         X, y = X.to(device).float(), y.to(device).float()
@@ -420,8 +502,11 @@ def valid_model(
 # %% Train the model [code]
 lr = 1E-3
 weight_decay = 1E-5
-n_epochs = 100
+n_epochs = TEST_EPOCHS if TEST_MODE else 100
 early_stopping_patience = 50
+
+if TEST_MODE:
+    print(f"TEST MODE: Training for only {n_epochs} epoch(s) to validate training loop")
 
 optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs - 1)
@@ -436,8 +521,12 @@ best_state, best_epoch = None, None
 for epoch in range(1, n_epochs + 1):
     print(f"Epoch {epoch}/{n_epochs}: ", end="")
 
+    # Limit batches in test mode for faster testing
+    max_batches = 10 if TEST_MODE else None  # Only process 10 batches in test mode
+    
     train_loss, train_rmse = train_one_epoch(
-        train_loader, model, loss_fn, optimizer, scheduler, epoch, device
+        train_loader, model, loss_fn, optimizer, scheduler, epoch, device,
+        max_batches=max_batches
     )
     val_loss, val_rmse = valid_model(test_loader, model, loss_fn, device)
 
@@ -463,5 +552,8 @@ if best_state is not None:
     model.load_state_dict(best_state)
 
 # %% Save the model [code]
-torch.save(model.state_dict(), "weights_challenge_1.pt")
-print("Model saved as 'weights_challenge_1.pt'")
+if not TEST_MODE:
+    torch.save(model.state_dict(), "weights_challenge_1.pt")
+    print("Model saved as 'weights_challenge_1.pt'")
+else:
+    print("\nTEST MODE: Skipping model save. Set TEST_MODE=False to train and save the full model.")
